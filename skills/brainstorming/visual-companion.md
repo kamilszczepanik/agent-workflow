@@ -39,8 +39,8 @@ bash scripts/start-server.sh --project-dir /path/to/project --open
 
 # Returns: {"type":"server-started","port":52341,
 #           "url":"http://localhost:52341/?key=ab12…",
-#           "screen_dir":"/path/to/project/.superpowers/brainstorm/12345-1706000000/content",
-#           "state_dir":"/path/to/project/.superpowers/brainstorm/12345-1706000000/state"}
+#           "screen_dir":"/path/to/project/.superpowers/brainstorm/session-a1B2c3D4e5/content",
+#           "state_dir":"/path/to/project/.superpowers/brainstorm/session-a1B2c3D4e5/state"}
 ```
 
 Save `screen_dir` and `state_dir` from the response. With `--open`, the browser opens itself when you push the first screen — you don't need to ask the user to open it, but still share the URL as a fallback (headless/remote setups won't auto-open).
@@ -55,7 +55,7 @@ without repeating it.
 
 **Finding connection info:** The server writes its startup JSON to `$STATE_DIR/server-info`. If you launched the server in the background and didn't capture stdout, read that file to get the URL and port. When using `--project-dir`, check `<project>/.superpowers/brainstorm/` for the session directory.
 
-**Note:** Pass the project root as `--project-dir` so mockups persist in `.superpowers/brainstorm/` and survive server restarts. Without it, files go to `/tmp` and get cleaned up. Remind the user to add `.superpowers/` to `.gitignore` if it's not already there.
+**Note:** Pass the project root as `--project-dir` so mockups persist in `.superpowers/brainstorm/` and survive server restarts. Without it, files go to a fresh `brainstorm-*` directory in the system temp dir (`$TMPDIR`, else `/tmp`) and get cleaned up. The port and key for restarts are kept outside the project, in `${XDG_STATE_HOME:-~/.local/state}/brainstorm-companion/`. The script refuses a `.superpowers/` or `.superpowers/brainstorm/` that is a symlink or owned by another user. Remind the user to add `.superpowers/` to `.gitignore` if it's not already there.
 
 **Launching the server by platform:**
 
@@ -101,7 +101,7 @@ bash scripts/start-server.sh \
   --url-host localhost
 ```
 
-Use `--url-host` to control what hostname is printed in the returned URL JSON.
+Use `--url-host` to control what hostname is printed in the returned URL JSON. The server only answers requests whose `Host` is that hostname, the bind host, or a loopback name (`localhost`, `127.0.0.1`, `[::1]`), so open the URL with the hostname it prints.
 
 ## The Loop
 
@@ -291,7 +291,7 @@ If `$STATE_DIR/events` doesn't exist, the user didn't interact with the browser 
 bash scripts/stop-server.sh $SESSION_DIR
 ```
 
-If the session used `--project-dir`, mockup files persist in `.superpowers/brainstorm/` for later reference. Only `/tmp` sessions get deleted on stop.
+If the session used `--project-dir`, mockup files persist in `.superpowers/brainstorm/` for later reference. Only temp-dir sessions get deleted on stop.
 
 ## Reference
 

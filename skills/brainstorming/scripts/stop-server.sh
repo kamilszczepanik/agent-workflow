@@ -2,9 +2,9 @@
 # Stop the brainstorm server and clean up
 # Usage: stop-server.sh <session_dir>
 #
-# Kills the server process. Only deletes session directory if it's
-# under /tmp (ephemeral). Persistent directories (.superpowers/) are
-# kept so mockups can be reviewed later.
+# Kills the server process. Only deletes session directory if it's an
+# ephemeral brainstorm-* dir in the temp dir. Persistent directories
+# (.superpowers/) are kept so mockups can be reviewed later.
 
 SESSION_DIR="$1"
 
@@ -70,6 +70,17 @@ is_brainstorm_server() {
   return 0
 }
 
+is_ephemeral_session_dir() {
+  local dir="${SESSION_DIR%/}" parent root
+  [[ "$(basename -- "$dir")" =~ ^brainstorm-[A-Za-z0-9-]{6,}$ ]] || return 1
+  [[ -d "$dir" && ! -L "$dir" && -O "$dir" ]] || return 1
+  parent="$(dirname -- "$dir")"
+  for root in "${TMPDIR:-/tmp}" /tmp; do
+    [[ "$parent" == "${root%/}" ]] && return 0
+  done
+  return 1
+}
+
 if [[ -f "$PID_FILE" ]]; then
   pid=$(cat "$PID_FILE")
 
@@ -109,8 +120,8 @@ if [[ -f "$PID_FILE" ]]; then
   rm -f "$PID_FILE" "$SERVER_ID_FILE" "${STATE_DIR}/server.log"
   mark_stopped "stop-server.sh"
 
-  # Only delete ephemeral /tmp directories
-  if [[ "$SESSION_DIR" == /tmp/* ]]; then
+  # Only delete ephemeral temp-dir sessions
+  if is_ephemeral_session_dir; then
     rm -rf "$SESSION_DIR"
   fi
 

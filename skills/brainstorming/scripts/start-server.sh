@@ -7,7 +7,7 @@
 #
 # Options:
 #   --project-dir <path>  Store session files under <path>/.superpowers/brainstorm/
-#                         instead of /tmp. Files persist after server stops.
+#                         instead of the temp dir. Files persist after server stops.
 #   --host <bind-host>    Host/interface to bind (default: 127.0.0.1).
 #                         Use 0.0.0.0 in remote/containerized environments.
 #   --url-host <host>     Hostname shown in returned URL JSON.
@@ -106,12 +106,26 @@ if [[ "$FOREGROUND" != "true" && "$FORCE_BACKGROUND" != "true" ]]; then
   fi
 fi
 
-# Session files (server.log, server-info, .last-token) embed the session key —
-# keep everything this script and the server create owner-only.
+# Session files (server.log, server-info, the persisted token) embed the session
+# key — keep everything this script and the server create owner-only.
 umask 077
 
-# Generate unique session directory
-SESSION_ID="$$-$(date +%s)"
+reject_unsafe_dir() {
+  if [[ -L "$1" ]] || { [[ -e "$1" ]] && { [[ ! -d "$1" ]] || [[ ! -O "$1" ]]; }; }; then
+    echo "{\"error\": \"Unsafe path (symlink, not a directory, or not owned by you): $1\"}"
+    exit 1
+  fi
+}
+
+ensure_private_dir() {
+  reject_unsafe_dir "$1"
+  mkdir -m 700 -- "$1" 2>/dev/null
+  reject_unsafe_dir "$1"
+  if [[ ! -d "$1" ]]; then
+    echo "{\"error\": \"Cannot create directory: $1\"}"
+    exit 1
+  fi
+}
 
 if [[ -n "$PROJECT_DIR" ]]; then
   # Make the project dir absolute now: the script cds into its own directory
@@ -121,13 +135,29 @@ if [[ -n "$PROJECT_DIR" ]]; then
     echo "{\"error\": \"Cannot create or enter --project-dir\"}"
     exit 1
   fi
-  SESSION_DIR="${PROJECT_DIR}/.superpowers/brainstorm/${SESSION_ID}"
+  ensure_private_dir "${PROJECT_DIR}/.superpowers"
+  ensure_private_dir "${PROJECT_DIR}/.superpowers/brainstorm"
+  SESSION_TEMPLATE="${PROJECT_DIR}/.superpowers/brainstorm/session-XXXXXXXXXX"
   # Persist the bound port and key per project so a restart reuses them and an
   # already-open browser tab reconnects to the same URL with a valid cookie.
-  export BRAINSTORM_PORT_FILE="${PROJECT_DIR}/.superpowers/brainstorm/.last-port"
-  export BRAINSTORM_TOKEN_FILE="${PROJECT_DIR}/.superpowers/brainstorm/.last-token"
+  if ! PROJECT_KEY="$(node -e 'process.stdout.write(require("crypto").createHash("sha256").update(process.argv[1]).digest("hex").slice(0, 32))' "$PROJECT_DIR")" || [[ -z "$PROJECT_KEY" ]]; then
+    echo '{"error": "Cannot hash --project-dir"}'
+    exit 1
+  fi
+  STATE_ROOT="${XDG_STATE_HOME:-$HOME/.local/state}"
+  mkdir -p -- "$STATE_ROOT"
+  ensure_private_dir "${STATE_ROOT}/brainstorm-companion"
+  ensure_private_dir "${STATE_ROOT}/brainstorm-companion/${PROJECT_KEY}"
+  export BRAINSTORM_PORT_FILE="${STATE_ROOT}/brainstorm-companion/${PROJECT_KEY}/port"
+  export BRAINSTORM_TOKEN_FILE="${STATE_ROOT}/brainstorm-companion/${PROJECT_KEY}/token"
 else
-  SESSION_DIR="/tmp/brainstorm-${SESSION_ID}"
+  TMP_ROOT="${TMPDIR:-/tmp}"
+  SESSION_TEMPLATE="${TMP_ROOT%/}/brainstorm-XXXXXXXXXX"
+fi
+
+if ! SESSION_DIR="$(mktemp -d "$SESSION_TEMPLATE")" || [[ -z "$SESSION_DIR" ]]; then
+  echo '{"error": "Cannot create a session directory"}'
+  exit 1
 fi
 
 STATE_DIR="${SESSION_DIR}/state"
@@ -135,8 +165,10 @@ PID_FILE="${STATE_DIR}/server.pid"
 LOG_FILE="${STATE_DIR}/server.log"
 SERVER_ID_FILE="${STATE_DIR}/server-instance-id"
 
-# Create fresh session directory with content and state peers
-mkdir -p "${SESSION_DIR}/content" "$STATE_DIR"
+if ! mkdir -- "${SESSION_DIR}/content" "$STATE_DIR"; then
+  echo '{"error": "Cannot create session subdirectories"}'
+  exit 1
+fi
 
 SERVER_ID=""
 if [[ -r /dev/urandom ]]; then
@@ -147,13 +179,6 @@ if ! [[ "$SERVER_ID" =~ ^[A-Za-z0-9_-]{32,64}$ ]]; then
 fi
 printf '%s\n' "$SERVER_ID" > "$SERVER_ID_FILE"
 chmod 600 "$SERVER_ID_FILE" 2>/dev/null || true
-
-# Kill any existing server
-if [[ -f "$PID_FILE" ]]; then
-  old_pid=$(cat "$PID_FILE")
-  kill "$old_pid" 2>/dev/null
-  rm -f "$PID_FILE"
-fi
 
 cd "$SCRIPT_DIR" || exit 1
 

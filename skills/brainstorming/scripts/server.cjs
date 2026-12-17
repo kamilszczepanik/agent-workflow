@@ -89,10 +89,8 @@ const randomPort = () => 49152 + Math.floor(Math.random() * 16383);
 function preferredPort() {
   if (process.env.BRAINSTORM_PORT) return Number(process.env.BRAINSTORM_PORT);
   if (PORT_FILE) {
-    try {
-      const p = Number(fs.readFileSync(PORT_FILE, 'utf-8').trim());
-      if (Number.isInteger(p) && p > 1023 && p < 65536) return p;
-    } catch (e) { /* no prior port recorded */ }
+    const p = Number(String(readPrivateFile(PORT_FILE) || '').trim());
+    if (Number.isInteger(p) && p > 1023 && p < 65536) return p;
   }
   return randomPort();
 }
@@ -118,15 +116,63 @@ let ownerPid = process.env.BRAINSTORM_OWNER_PID ? Number(process.env.BRAINSTORM_
 // remote binds — and defeats DNS rebinding — where a Host/Origin allowlist
 // cannot. It rides the served URL as ?key= and is mirrored into a cookie on
 // first load so same-origin subresources and the WebSocket carry it for free.
-// Persisted alongside the port (BRAINSTORM_TOKEN_FILE) so a restart keeps the
-// same key and an already-open tab's cookie still validates.
+// Persisted alongside the port (BRAINSTORM_TOKEN_FILE, in a private per-user
+// state dir outside the project) so a restart keeps the same key and an
+// already-open tab's cookie still validates.
 const TOKEN_FILE = process.env.BRAINSTORM_TOKEN_FILE || null;
 function generateToken() {
   return crypto.randomBytes(32).toString('hex');
 }
 
-function chmodOwnerOnly(file) {
-  try { fs.chmodSync(file, 0o600); } catch (e) { /* best effort */ }
+function currentUid() {
+  return typeof process.getuid === 'function' ? process.getuid() : null;
+}
+
+function isPrivateDir(dir) {
+  try {
+    const st = fs.lstatSync(dir);
+    if (!st.isDirectory()) return false;
+    const uid = currentUid();
+    if (uid !== null && st.uid !== uid) return false;
+    if (process.platform !== 'win32' && (st.mode & 0o022)) return false;
+    return true;
+  } catch (e) {
+    return false;
+  }
+}
+
+function readPrivateFile(file) {
+  if (!isPrivateDir(path.dirname(file))) return null;
+  let fd;
+  try {
+    fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
+    const st = fs.fstatSync(fd);
+    const uid = currentUid();
+    if (!st.isFile() || st.nlink !== 1) return null;
+    if (uid !== null && st.uid !== uid) return null;
+    if (process.platform !== 'win32' && (st.mode & 0o077)) return null;
+    return fs.readFileSync(fd, 'utf-8');
+  } catch (e) {
+    return null;
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd);
+  }
+}
+
+function writePrivateFile(file, data) {
+  const tmp = path.join(path.dirname(file), '.' + path.basename(file) + '.' + crypto.randomBytes(8).toString('hex'));
+  const fd = fs.openSync(tmp, 'wx', 0o600);
+  try {
+    fs.writeFileSync(fd, data);
+  } finally {
+    fs.closeSync(fd);
+  }
+  try {
+    fs.renameSync(tmp, file);
+  } catch (e) {
+    fs.rmSync(tmp, { force: true });
+    throw e;
+  }
 }
 
 function initialToken() {
@@ -134,13 +180,8 @@ function initialToken() {
     return { value: process.env.BRAINSTORM_TOKEN, source: 'env' };
   }
   if (TOKEN_FILE) {
-    try {
-      const t = fs.readFileSync(TOKEN_FILE, 'utf-8').trim();
-      if (/^[0-9a-f]{32,}$/i.test(t)) {
-        chmodOwnerOnly(TOKEN_FILE);
-        return { value: t, source: 'file' };
-      }
-    } catch (e) { /* no prior token recorded */ }
+    const t = String(readPrivateFile(TOKEN_FILE) || '').trim();
+    if (/^[0-9a-f]{32,}$/i.test(t)) return { value: t, source: 'file' };
   }
   return { value: generateToken(), source: 'generated' };
 }
@@ -374,6 +415,29 @@ function securityHeaders(headers = {}) {
   };
 }
 
+const ALLOWED_HOSTNAMES = new Set(
+  ['localhost', '127.0.0.1', '[::1]', HOST, URL_HOST]
+    .filter(h => h && h !== '0.0.0.0' && h !== '::')
+    .map(h => urlHostForHttp(h).toLowerCase())
+);
+
+function hostnameOf(hostHeader) {
+  const h = String(hostHeader).toLowerCase();
+  if (h.startsWith('[')) {
+    const end = h.indexOf(']');
+    return end < 0 ? null : h.slice(0, end + 1);
+  }
+  const colon = h.indexOf(':');
+  return colon < 0 ? h : h.slice(0, colon);
+}
+
+function isAllowedHost(req) {
+  const host = req.headers.host;
+  if (!host) return false;
+  const name = hostnameOf(host);
+  return name !== null && ALLOWED_HOSTNAMES.has(name);
+}
+
 function isAllowedWebSocketOrigin(req) {
   const origin = req.headers.origin;
   if (!origin) return true;
@@ -385,7 +449,7 @@ function isAllowedWebSocketOrigin(req) {
 // ========== HTTP Request Handler ==========
 
 function handleRequest(req, res) {
-  if (!isAuthorized(req)) {
+  if (!isAllowedHost(req) || !isAuthorized(req)) {
     res.writeHead(403, securityHeaders({ 'Content-Type': 'text/html; charset=utf-8' }));
     res.end(FORBIDDEN_PAGE);
     return;
@@ -442,7 +506,7 @@ function handleRequest(req, res) {
 const clients = new Set();
 
 function handleUpgrade(req, socket) {
-  if (!isAuthorized(req) || !isAllowedWebSocketOrigin(req)) { socket.destroy(); return; }
+  if (!isAllowedHost(req) || !isAuthorized(req) || !isAllowedWebSocketOrigin(req)) { socket.destroy(); return; }
 
   const key = req.headers['sec-websocket-key'];
   if (!key) { socket.destroy(); return; }
@@ -617,10 +681,11 @@ function startServer() {
     console.log(JSON.stringify({ type: 'server-stopped', reason }));
     const infoFile = path.join(STATE_DIR, 'server-info');
     if (fs.existsSync(infoFile)) fs.unlinkSync(infoFile);
-    fs.writeFileSync(
-      path.join(STATE_DIR, 'server-stopped'),
-      JSON.stringify({ reason, timestamp: Date.now() }) + '\n'
-    );
+    try {
+      writePrivateFile(path.join(STATE_DIR, 'server-stopped'), JSON.stringify({ reason, timestamp: Date.now() }) + '\n');
+    } catch (e) {
+      console.error('Failed to write server-stopped:', e.message);
+    }
     watcher.close();
     clearInterval(lifecycleCheck);
     // Close any upgraded WebSocket sockets so server.close() can complete and
@@ -669,14 +734,11 @@ function startServer() {
     // them — but ONLY when we got our preferred port. On a fallback we bound a
     // *different* port because someone else holds the preferred one; persisting
     // would overwrite the shared files and strand that other session's open tab.
-    if (PORT_FILE && !triedFallback) {
-      try { fs.writeFileSync(PORT_FILE, String(PORT)); } catch (e) { /* best effort */ }
-      if (TOKEN_FILE) {
-        try {
-          fs.writeFileSync(TOKEN_FILE, TOKEN, { mode: 0o600 });
-          chmodOwnerOnly(TOKEN_FILE);
-        } catch (e) { /* best effort */ }
-      }
+    if (PORT_FILE && !triedFallback && isPrivateDir(path.dirname(PORT_FILE))) {
+      try { writePrivateFile(PORT_FILE, String(PORT)); } catch (e) { /* best effort */ }
+    }
+    if (TOKEN_FILE && !triedFallback && isPrivateDir(path.dirname(TOKEN_FILE))) {
+      try { writePrivateFile(TOKEN_FILE, TOKEN); } catch (e) { /* best effort */ }
     }
     const info = JSON.stringify({
       type: 'server-started', port: Number(PORT), host: HOST,
@@ -685,7 +747,7 @@ function startServer() {
     });
     console.log(info);
     // server-info embeds the key — keep it owner-only.
-    fs.writeFileSync(path.join(STATE_DIR, 'server-info'), info + '\n', { mode: 0o600 });
+    writePrivateFile(path.join(STATE_DIR, 'server-info'), info + '\n');
   }
 
   server.on('error', (err) => {
