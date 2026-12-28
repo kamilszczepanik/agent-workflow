@@ -27,6 +27,10 @@ My Claude Code workflow as skills and agents. My agents write the code. I decide
 - `reviewer`: reviews a diff along one dimension and writes findings to a file.
 - `tester`: walks test steps in a real browser and writes a verdict with evidence under each step.
 
+## Prompts
+
+- [`cloud-bill-guard`](prompts/cloud-bill-guard/README.md): one prompt for your coding agent. It finds what in your project could cause a surprise cloud bill and changes nothing until you say yes. You do not need to install anything.
+
 ## Install
 
 1. Copy `skills/` into `~/.claude/skills/` and `agents/` into `~/.claude/agents/`. If a skill or agent with the same name already exists, compare the two first. Do not overwrite your files silently.
